@@ -13,6 +13,39 @@ impl ComfyUIClient {
         }
     }
 
+    pub fn generate_img2img(
+        &self,
+        prompt: &str,
+        negative_prompt: &str,
+        steps: u32,
+        denoise: f32,
+        checkpoint: &str,
+        input_image: &str,
+    ) -> Result<String, String> {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let workflow =
+            self.build_img2img_workflow(prompt, negative_prompt, steps, denoise, checkpoint, input_image, seed);
+
+        let body = json!({ "prompt": workflow });
+        let resp: Value = ureq::post(&format!("{}/prompt", self.base_url))
+            .set("Content-Type", "application/json")
+            .send_json(&body)
+            .map_err(|e| format!("ComfyUI unreachable: {}", e))?
+            .into_json()
+            .map_err(|e| format!("Bad response: {}", e))?;
+
+        let prompt_id = resp["prompt_id"]
+            .as_str()
+            .ok_or("No prompt_id in response")?
+            .to_string();
+
+        self.poll_until_done(&prompt_id)
+    }
+
     pub fn generate(
         &self,
         prompt: &str,
@@ -161,6 +194,63 @@ impl ComfyUIClient {
             "7": {
                 "class_type": "SaveImage",
                 "inputs": { "filename_prefix": "sd_gen", "images": ["6", 0] }
+            }
+        })
+    }
+
+    fn build_img2img_workflow(
+        &self,
+        prompt: &str,
+        negative_prompt: &str,
+        steps: u32,
+        denoise: f32,
+        checkpoint: &str,
+        input_image: &str,
+        seed: u64,
+    ) -> Value {
+        json!({
+            "1": {
+                "class_type": "CheckpointLoaderSimple",
+                "inputs": { "ckpt_name": checkpoint }
+            },
+            "2": {
+                "class_type": "CLIPTextEncode",
+                "inputs": { "text": prompt, "clip": ["1", 1] }
+            },
+            "3": {
+                "class_type": "CLIPTextEncode",
+                "inputs": { "text": negative_prompt, "clip": ["1", 1] }
+            },
+            "4": {
+                "class_type": "LoadImage",
+                "inputs": { "image": input_image }
+            },
+            "5": {
+                "class_type": "VAEEncode",
+                "inputs": { "pixels": ["4", 0], "vae": ["1", 2] }
+            },
+            "6": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "seed": seed,
+                    "steps": steps,
+                    "cfg": 7.0,
+                    "sampler_name": "euler",
+                    "scheduler": "normal",
+                    "denoise": denoise,
+                    "model": ["1", 0],
+                    "positive": ["2", 0],
+                    "negative": ["3", 0],
+                    "latent_image": ["5", 0]
+                }
+            },
+            "7": {
+                "class_type": "VAEDecode",
+                "inputs": { "samples": ["6", 0], "vae": ["1", 2] }
+            },
+            "8": {
+                "class_type": "SaveImage",
+                "inputs": { "filename_prefix": "sd_gen", "images": ["7", 0] }
             }
         })
     }

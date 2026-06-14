@@ -1,14 +1,17 @@
 mod comfyui;
 mod frontend;
 
+use base64::Engine as _;
 use comfyui::ComfyUIClient;
 use serde::Deserialize;
 use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response};
 
 const COMFYUI_URL: &str = "http://127.0.0.1:8188";
 const COMFYUI_PATH: &str = "/home/zyf/ComfyUI";
-const DEFAULT_CHECKPOINT: &str = "v1-5-pruned-emaonly.safetensors";
+const COMFYUI_INPUT_DIR: &str = "/home/zyf/ComfyUI/input";
+const DEFAULT_CHECKPOINT: &str = "sdxl10ArienmixxlAsian_v45Pruned.safetensors";
 
 #[derive(Deserialize)]
 struct GenerateRequest {
@@ -21,6 +24,10 @@ struct GenerateRequest {
     width: u32,
     #[serde(default = "default_height")]
     height: u32,
+    #[serde(default)]
+    init_image: String,
+    #[serde(default = "default_denoise")]
+    denoise: f32,
 }
 
 fn default_negative() -> String {
@@ -29,6 +36,7 @@ fn default_negative() -> String {
 fn default_steps() -> u32 { 20 }
 fn default_width() -> u32 { 768 }
 fn default_height() -> u32 { 768 }
+fn default_denoise() -> f32 { 0.7 }
 
 fn main() {
     let _ = fs::create_dir_all("output");
@@ -59,18 +67,53 @@ fn handle(request: &mut tiny_http::Request, comfyui: &ComfyUIClient) -> tiny_htt
                 Ok(r) => r,
                 Err(e) => return json_response(400, &format!(r#"{{"error":"{}"}}"#, e)),
             };
-            match comfyui.generate(
-                &req.prompt,
-                &req.negative_prompt,
-                req.steps,
-                req.width,
-                req.height,
-                DEFAULT_CHECKPOINT,
-            ) {
-                Ok(filename) => {
-                    json_response(200, &format!(r#"{{"filename":"{}"}}"#, filename))
+
+            if !req.init_image.is_empty() {
+                // Image-to-image mode
+                let raw_b64 = if let Some(idx) = req.init_image.find(";base64,") {
+                    &req.init_image[idx + 8..]
+                } else {
+                    &req.init_image
+                };
+                let img_bytes = match base64::engine::general_purpose::STANDARD.decode(raw_b64) {
+                    Ok(b) => b,
+                    Err(e) => return json_response(400, &format!(r#"{{"error":"invalid base64: {}"}}"#, e)),
+                };
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                let filename = format!("img2img_{}.png", ts);
+                let input_path = format!("{}/{}", COMFYUI_INPUT_DIR, filename);
+                if let Err(e) = fs::write(&input_path, &img_bytes) {
+                    return json_response(500, &format!(r#"{{"error":"Cannot save input: {}"}}"#, e));
                 }
-                Err(e) => json_response(503, &format!(r#"{{"error":"{}"}}"#, e)),
+                match comfyui.generate_img2img(
+                    &req.prompt,
+                    &req.negative_prompt,
+                    req.steps,
+                    req.denoise,
+                    DEFAULT_CHECKPOINT,
+                    &filename,
+                ) {
+                    Ok(fname) => json_response(200, &format!(r#"{{"filename":"{}"}}"#, fname)),
+                    Err(e) => json_response(503, &format!(r#"{{"error":"{}"}}"#, e)),
+                }
+            } else {
+                // Text-to-image mode (existing)
+                match comfyui.generate(
+                    &req.prompt,
+                    &req.negative_prompt,
+                    req.steps,
+                    req.width,
+                    req.height,
+                    DEFAULT_CHECKPOINT,
+                ) {
+                    Ok(filename) => {
+                        json_response(200, &format!(r#"{{"filename":"{}"}}"#, filename))
+                    }
+                    Err(e) => json_response(503, &format!(r#"{{"error":"{}"}}"#, e)),
+                }
             }
         }
 
