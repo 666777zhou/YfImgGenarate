@@ -4,13 +4,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct ComfyUIClient {
     base_url: String,
+    lora_name: String,
+    lora_strength: f32,
 }
 
 impl ComfyUIClient {
-    pub fn new(base_url: &str) -> Self {
+    pub fn new(base_url: &str, lora_name: &str, lora_strength: f32) -> Self {
         Self {
             base_url: base_url.to_string(),
+            lora_name: lora_name.to_string(),
+            lora_strength,
         }
+    }
+
+    pub fn generate(
+        &self,
+        prompt: &str,
+        negative_prompt: &str,
+        steps: u32,
+        width: u32,
+        height: u32,
+        checkpoint: &str,
+    ) -> Result<String, String> {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let workflow = self.build_workflow(prompt, negative_prompt, steps, width, height, checkpoint, seed);
+        self.submit_and_poll(&workflow)
     }
 
     pub fn generate_img2img(
@@ -29,39 +51,10 @@ impl ComfyUIClient {
 
         let workflow =
             self.build_img2img_workflow(prompt, negative_prompt, steps, denoise, checkpoint, input_image, seed);
-
-        let body = json!({ "prompt": workflow });
-        let resp: Value = ureq::post(&format!("{}/prompt", self.base_url))
-            .set("Content-Type", "application/json")
-            .send_json(&body)
-            .map_err(|e| format!("ComfyUI unreachable: {}", e))?
-            .into_json()
-            .map_err(|e| format!("Bad response: {}", e))?;
-
-        let prompt_id = resp["prompt_id"]
-            .as_str()
-            .ok_or("No prompt_id in response")?
-            .to_string();
-
-        self.poll_until_done(&prompt_id)
+        self.submit_and_poll(&workflow)
     }
 
-    pub fn generate(
-        &self,
-        prompt: &str,
-        negative_prompt: &str,
-        steps: u32,
-        width: u32,
-        height: u32,
-        checkpoint: &str,
-    ) -> Result<String, String> {
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        let workflow = self.build_workflow(prompt, negative_prompt, steps, width, height, checkpoint, seed);
-
+    fn submit_and_poll(&self, workflow: &Value) -> Result<String, String> {
         let body = json!({ "prompt": workflow });
         let resp: Value = ureq::post(&format!("{}/prompt", self.base_url))
             .set("Content-Type", "application/json")
@@ -79,7 +72,7 @@ impl ComfyUIClient {
     }
 
     fn poll_until_done(&self, prompt_id: &str) -> Result<String, String> {
-        for _ in 0..120 {
+        for _ in 0..300 {
             std::thread::sleep(std::time::Duration::from_secs(1));
 
             let history: Value =
@@ -145,6 +138,36 @@ impl ComfyUIClient {
         Ok(models)
     }
 
+    /// Returns (model_ref, clip_ref) — either direct from checkpoint (node 1)
+    /// or through LoraLoader (node 9) if LoRA is configured.
+    fn model_clip_refs(&self) -> (Value, Value) {
+        if self.lora_name.is_empty() {
+            (json!(["1", 0]), json!(["1", 1]))
+        } else {
+            (json!(["9", 0]), json!(["9", 1]))
+        }
+    }
+
+    /// Inserts LoraLoader node (9) if lora is configured, otherwise none.
+    fn lora_node(&self) -> Value {
+        if self.lora_name.is_empty() {
+            json!(null)
+        } else {
+            json!({
+                "9": {
+                    "class_type": "LoraLoader",
+                    "inputs": {
+                        "lora_name": self.lora_name,
+                        "strength_model": self.lora_strength,
+                        "strength_clip": self.lora_strength,
+                        "model": ["1", 0],
+                        "clip": ["1", 1]
+                    }
+                }
+            })
+        }
+    }
+
     fn build_workflow(
         &self,
         prompt: &str,
@@ -155,18 +178,21 @@ impl ComfyUIClient {
         checkpoint: &str,
         seed: u64,
     ) -> Value {
-        json!({
+        let (model, clip) = self.model_clip_refs();
+        let lora = self.lora_node();
+
+        let mut workflow = json!({
             "1": {
                 "class_type": "CheckpointLoaderSimple",
                 "inputs": { "ckpt_name": checkpoint }
             },
             "2": {
                 "class_type": "CLIPTextEncode",
-                "inputs": { "text": prompt, "clip": ["1", 1] }
+                "inputs": { "text": prompt, "clip": clip }
             },
             "3": {
                 "class_type": "CLIPTextEncode",
-                "inputs": { "text": negative_prompt, "clip": ["1", 1] }
+                "inputs": { "text": negative_prompt, "clip": clip }
             },
             "4": {
                 "class_type": "EmptyLatentImage",
@@ -181,7 +207,7 @@ impl ComfyUIClient {
                     "sampler_name": "euler",
                     "scheduler": "normal",
                     "denoise": 1.0,
-                    "model": ["1", 0],
+                    "model": model,
                     "positive": ["2", 0],
                     "negative": ["3", 0],
                     "latent_image": ["4", 0]
@@ -195,7 +221,14 @@ impl ComfyUIClient {
                 "class_type": "SaveImage",
                 "inputs": { "filename_prefix": "sd_gen", "images": ["6", 0] }
             }
-        })
+        });
+
+        if !self.lora_name.is_empty() {
+            let map = workflow.as_object_mut().unwrap();
+            map.insert("9".to_string(), lora["9"].clone());
+        }
+
+        workflow
     }
 
     fn build_img2img_workflow(
@@ -208,18 +241,21 @@ impl ComfyUIClient {
         input_image: &str,
         seed: u64,
     ) -> Value {
-        json!({
+        let (model, clip) = self.model_clip_refs();
+        let lora = self.lora_node();
+
+        let mut workflow = json!({
             "1": {
                 "class_type": "CheckpointLoaderSimple",
                 "inputs": { "ckpt_name": checkpoint }
             },
             "2": {
                 "class_type": "CLIPTextEncode",
-                "inputs": { "text": prompt, "clip": ["1", 1] }
+                "inputs": { "text": prompt, "clip": clip }
             },
             "3": {
                 "class_type": "CLIPTextEncode",
-                "inputs": { "text": negative_prompt, "clip": ["1", 1] }
+                "inputs": { "text": negative_prompt, "clip": clip }
             },
             "4": {
                 "class_type": "LoadImage",
@@ -238,7 +274,7 @@ impl ComfyUIClient {
                     "sampler_name": "euler",
                     "scheduler": "normal",
                     "denoise": denoise,
-                    "model": ["1", 0],
+                    "model": model,
                     "positive": ["2", 0],
                     "negative": ["3", 0],
                     "latent_image": ["5", 0]
@@ -252,6 +288,13 @@ impl ComfyUIClient {
                 "class_type": "SaveImage",
                 "inputs": { "filename_prefix": "sd_gen", "images": ["7", 0] }
             }
-        })
+        });
+
+        if !self.lora_name.is_empty() {
+            let map = workflow.as_object_mut().unwrap();
+            map.insert("9".to_string(), lora["9"].clone());
+        }
+
+        workflow
     }
 }

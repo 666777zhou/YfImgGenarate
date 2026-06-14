@@ -12,6 +12,8 @@ const COMFYUI_URL: &str = "http://127.0.0.1:8188";
 const COMFYUI_PATH: &str = "/home/zyf/ComfyUI";
 const COMFYUI_INPUT_DIR: &str = "/home/zyf/ComfyUI/input";
 const DEFAULT_CHECKPOINT: &str = "sdxl10ArienmixxlAsian_v45Pruned.safetensors";
+const LORA_NAME: &str = "";                // e.g. "yangmi_illustrious.safetensors"
+const LORA_STRENGTH: f32 = 1.0;            // typically 0.5–1.0
 
 #[derive(Deserialize)]
 struct GenerateRequest {
@@ -40,7 +42,7 @@ fn default_denoise() -> f32 { 0.7 }
 
 fn main() {
     let _ = fs::create_dir_all("output");
-    let comfyui = ComfyUIClient::new(COMFYUI_URL);
+    let comfyui = ComfyUIClient::new(COMFYUI_URL, LORA_NAME, LORA_STRENGTH);
     let server = tiny_http::Server::http("0.0.0.0:8080").expect("Cannot start server");
     println!("Server: http://0.0.0.0:8080");
     println!("ComfyUI: {}", COMFYUI_URL);
