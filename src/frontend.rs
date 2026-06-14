@@ -166,7 +166,7 @@ async function send() {
 
     var metaText = steps + ' steps';
     if (lastImageB64) {
-      metaText += ' | denoise ' + parseFloat(document.getElementById('denoise')).value.toFixed(2);
+      metaText += ' | denoise ' + parseFloat(document.getElementById('denoise').value).toFixed(2);
     }
     metaText += ' | ' + w_h[0] + 'x' + w_h[1];
 
